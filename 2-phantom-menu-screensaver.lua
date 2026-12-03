@@ -2,8 +2,10 @@
 Phantom menu sleep screen: an Atlus-style (Persona-like) menu screen built from the current book.
 
 Enable it in: Settings > Screen > Sleep screen > Wallpaper > "Show phantom menu on sleep screen".
-Everything is drawn into an offscreen 8-bit buffer (shapes, rotated letters, the tilted cover),
-then copied to the screen in one go. Layout coordinates are in a 1236 x 1648 design space,
+Everything is drawn into an offscreen buffer (shapes, rotated letters, the tilted cover), then
+copied to the screen in one go. The buffer is 8-bit greyscale by default, or 32-bit colour when
+the screen is a colour e-ink one and a colour theme is picked in
+Sleep screen > Wallpaper > "Phantom menu theme". Layout coordinates are in a 1236 x 1648 design space,
 scaled to the actual screen.
 --]]
 
@@ -24,13 +26,68 @@ local _ = require("gettext")
 
 local Screen = Device.screen
 local C8 = Blitbuffer.Color8
+local ColorRGB32 = Blitbuffer.ColorRGB32
 
 local SCREENSAVER_TYPE = "phantom_menu"
 
-local BLACK, WHITE = 0x00, 0xFF
-local RAY = 0x22 -- speed rays on the black background
-local TEX_DARK, TEX_LIGHT = 0x46, 0xE6 -- the art texture inside the splash, kept dim behind the cover
-local DIM_TEXT = 0xB4 -- values on unselected menu rows
+local THEME_SETTING = "phantom_menu_theme"
+
+-- A colour is { r, g, b, l = luminance }: l is what greyscale buffers get.
+local function col(hex)
+    local r, g, b = bit.band(bit.rshift(hex, 16), 0xFF), bit.band(bit.rshift(hex, 8), 0xFF), bit.band(hex, 0xFF)
+    return { r, g, b, l = math.floor(0.299 * r + 0.587 * g + 0.114 * b + 0.5) }
+end
+
+-- Every colour on the screen is one of these roles.
+--   ink / paper    the dark and light of the layout (outlines, rims, shadows and text)
+--   accent         selected menu row, pointer, ticker bar; on_accent is text drawn on it
+--   tag / tag_text the weekday block on the calendar card
+--   ray            speed rays on the background
+--   tex_dark/light the art texture inside the splash, kept dim behind the cover
+--   dim            values on unselected menu rows
+--   scrap_accent   share of ransom-note letters printed on accent-coloured scraps
+-- "classic" is the original black and white look and is used on greyscale screens.
+local THEMES = {
+    classic = {
+        name = "Classic (black and white)",
+        ink = col(0x000000), paper = col(0xFFFFFF),
+        accent = col(0xFFFFFF), on_accent = col(0x000000),
+        tag = col(0x000000), tag_text = col(0xFFFFFF),
+        ray = col(0x222222), tex_dark = col(0x464646), tex_light = col(0xE6E6E6),
+        dim = col(0xB4B4B4), scrap_accent = 0,
+    },
+    persona3 = {
+        name = "Persona 3 (blue)",
+        ink = col(0x050B2B), paper = col(0xE6F7FF),
+        accent = col(0x19B5FE), on_accent = col(0x050B2B),
+        tag = col(0x0B3FBF), tag_text = col(0xE6F7FF),
+        ray = col(0x0A1D52), tex_dark = col(0x0B2A6B), tex_light = col(0x2FB6F5),
+        dim = col(0x7FA9D6), scrap_accent = 0.3,
+    },
+    persona4 = {
+        name = "Persona 4 (yellow)",
+        ink = col(0x0A0A0A), paper = col(0xFFFBE6),
+        accent = col(0xFFD500), on_accent = col(0x0A0A0A),
+        tag = col(0x0A0A0A), tag_text = col(0xFFD500),
+        ray = col(0x3A2E00), tex_dark = col(0x7A5C00), tex_light = col(0xFFD500),
+        dim = col(0xC9B458), scrap_accent = 0.3,
+    },
+    persona5 = {
+        name = "Persona 5 (red)",
+        ink = col(0x0A0A0A), paper = col(0xFFFFFF),
+        accent = col(0xE5191C), on_accent = col(0xFFFFFF),
+        tag = col(0xE5191C), tag_text = col(0xFFFFFF),
+        ray = col(0x3A0508), tex_dark = col(0x5A0A0D), tex_light = col(0xE5191C),
+        dim = col(0xA8A8A8), scrap_accent = 0.3,
+    },
+}
+local THEME_ORDER = { "classic", "persona3", "persona4", "persona5" }
+
+-- Not part of any theme: black and white for masks, whatever the theme.
+local MASK_ON, MASK_OFF = col(0xFFFFFF), col(0x000000)
+
+-- true while drawing into 32-bit colour buffers, false for 8-bit greyscale ones
+local rgb_mode = false
 
 local FONT = {
     sans_bi = "noto/NotoSans-BoldItalic.ttf",
@@ -46,7 +103,7 @@ local RANSOM_FACES = {
 local RANSOM_SCALES = { 0.82, 0.96, 1.1 }
 
 --------------------------------------------------------------------------------
--- Drawing helpers (all on 8-bit grayscale buffers)
+-- Drawing helpers (on 8-bit greyscale or 32-bit colour buffers, see rgb_mode)
 --------------------------------------------------------------------------------
 
 -- deterministic random numbers, so a book always gets the same scraps and splash
@@ -66,8 +123,38 @@ local function stringSeed(s)
     return h
 end
 
+-- the Blitbuffer colour for one of our colours, in the current mode
+local function bbColor(c)
+    if rgb_mode then return ColorRGB32(c[1], c[2], c[3], 0xFF) end
+    return C8(c.l)
+end
+
+-- note: paintRect and fill take a luminance, so colour buffers need paintRectRGB32
+local function paintRect(bb, x, y, w, h, c)
+    if rgb_mode then
+        bb:paintRectRGB32(x, y, w, h, bbColor(c))
+    else
+        bb:paintRect(x, y, w, h, bbColor(c))
+    end
+end
+
+-- sets one pixel (an element of a pixel row) to a colour
+local function putPixel(p, c)
+    if rgb_mode then
+        p.r, p.g, p.b, p.alpha = c[1], c[2], c[3], 0xFF
+    else
+        p.a = c.l
+    end
+end
+
+-- luminance (0-255) of a pixel of one of our buffers
+local function lumaOf(p)
+    if rgb_mode then return (p.r * 77 + p.g * 150 + p.b * 29) / 256 end
+    return p.a
+end
+
 -- even-odd scanline fill; pts is a flat {x1, y1, x2, y2, ...} list,
--- fill is a gray value or a function(y, x0, x1) painting that span itself
+-- fill is a colour or a function(y, x0, x1) painting that span itself
 local function fillPoly(bb, pts, fill)
     local n = #pts / 2
     local w, h = bb:getWidth(), bb:getHeight()
@@ -77,7 +164,7 @@ local function fillPoly(bb, pts, fill)
         if pts[i] > ymax then ymax = pts[i] end
     end
     ymin, ymax = math.max(0, math.floor(ymin)), math.min(h - 1, math.ceil(ymax))
-    local color = type(fill) == "number" and C8(fill)
+    local color = type(fill) == "table" and fill
     local xs = {}
     for y = ymin, ymax do
         local yc = y + 0.5
@@ -97,7 +184,7 @@ local function fillPoly(bb, pts, fill)
             local x1 = math.min(w - 1, math.floor(xs[k + 1] - 0.5))
             if x1 >= x0 then
                 if color then
-                    bb:paintRect(x0, y, x1 - x0 + 1, 1, color)
+                    paintRect(bb, x0, y, x1 - x0 + 1, 1, color)
                 else
                     fill(y, x0, x1)
                 end
@@ -125,14 +212,14 @@ local function centroid(pts)
     return sx / n, sy / n
 end
 
-local function thickLine(bb, x0, y0, x1, y1, width, value)
+local function thickLine(bb, x0, y0, x1, y1, width, color)
     local dx, dy = x1 - x0, y1 - y0
     local len = math.sqrt(dx * dx + dy * dy)
     local nx, ny = -dy / len * width / 2, dx / len * width / 2
-    fillPoly(bb, { x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny }, value)
+    fillPoly(bb, { x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny }, color)
 end
 
-local function star(bb, x, y, r, value)
+local function star(bb, x, y, r, color)
     local pts = {}
     for k = 0, 9 do
         local rr = k % 2 == 0 and r or r * 0.42
@@ -140,7 +227,7 @@ local function star(bb, x, y, r, value)
         pts[#pts + 1] = x + rr * math.cos(a)
         pts[#pts + 1] = y + rr * math.sin(a)
     end
-    fillPoly(bb, pts, value)
+    fillPoly(bb, pts, color)
 end
 
 -- half extents of a w x h box rotated by deg
@@ -151,8 +238,8 @@ end
 
 -- Draws src rotated counter-clockwise by deg around its center, centered on (cx, cy).
 -- With a mask (same size as src), only pixels where the mask is set are drawn.
--- With a value, that gray is painted instead of src's pixels (src may then be nil).
-local function rotBlit(dst, src, mask, cx, cy, deg, value)
+-- With a colour, that is painted instead of src's pixels (src may then be nil).
+local function rotBlit(dst, src, mask, cx, cy, deg, color)
     local ref = src or mask
     local sw, sh = ref:getWidth(), ref:getHeight()
     local dw, dh = dst:getWidth(), dst:getHeight()
@@ -169,17 +256,27 @@ local function rotBlit(dst, src, mask, cx, cy, deg, value)
             local sx = math.floor(u * c - v * s + hw)
             local sy = math.floor(u * s + v * c + hh)
             if sx >= 0 and sx < sw and sy >= 0 and sy < sh then
-                if not mask or mask:getPixelP(sx, sy)[0].a > 127 then
-                    row[x].a = value or src:getPixelP(sx, sy)[0].a
+                local m = mask and mask:getPixelP(sx, sy)[0]
+                if not m or (rgb_mode and m.r or m.a) > 127 then
+                    if color then
+                        putPixel(row[x], color)
+                    elseif rgb_mode then
+                        local s = src:getPixelP(sx, sy)[0]
+                        local d = row[x]
+                        d.r, d.g, d.b, d.alpha = s.r, s.g, s.b, 0xFF
+                    else
+                        row[x].a = src:getPixelP(sx, sy)[0].a
+                    end
                 end
             end
         end
     end
 end
 
-local function newBB(w, h, value)
-    local bb = Blitbuffer.new(math.max(1, math.floor(w)), math.max(1, math.floor(h)), Blitbuffer.TYPE_BB8)
-    bb:fill(C8(value or BLACK))
+local function newBB(w, h, color)
+    local bb = Blitbuffer.new(math.max(1, math.floor(w)), math.max(1, math.floor(h)),
+        rgb_mode and Blitbuffer.TYPE_BBRGB32 or Blitbuffer.TYPE_BB8)
+    paintRect(bb, 0, 0, bb:getWidth(), bb:getHeight(), color or MASK_OFF)
     return bb
 end
 
@@ -193,11 +290,11 @@ local function face(name, px)
 end
 
 -- anchor: "l", "m" or "r" on x, "t" or "m" on y; returns the text size
-local function drawText(bb, text, font_name, px, value, x, y, ax, ay, max_width)
+local function drawText(bb, text, font_name, px, color, x, y, ax, ay, max_width)
     local tw = TextWidget:new {
         text = text,
         face = face(font_name, px),
-        fgcolor = C8(value),
+        fgcolor = bbColor(color),
         max_width = max_width,
     }
     local size = tw:getSize()
@@ -208,36 +305,40 @@ local function drawText(bb, text, font_name, px, value, x, y, ax, ay, max_width)
     return size
 end
 
--- ransom note: every letter on its own scrap, mixed faces and sizes, some inverted, all tilted.
+-- ransom note: every letter on its own scrap, mixed faces and sizes, some inverted (and, in colour
+-- themes, some printed on accent-coloured scraps), all tilted.
 -- slope tilts the whole line (pixels down per pixel right). Returns the x after the last letter.
-local function ransom(dst, mask, x, y, text, size, rand, opts)
+local function ransom(dst, mask, x, y, text, size, rand, theme, opts)
     opts = opts or {}
     local inv_ratio = opts.inv_ratio or 0.5
+    local accent_ratio = opts.no_accent and 0 or theme.scrap_accent
     local start_x = x
     for _, ch in ipairs(util.splitToChars(text)) do
         if ch == " " then
             x = x + size * 0.35
         else
-            local inv = rand() < inv_ratio
+            local r = rand()
+            local inv = r < inv_ratio
+            local on_accent = not inv and r > 1 - accent_ratio
             local tw = TextWidget:new {
                 text = ch,
                 face = face(RANSOM_FACES[math.min(#RANSOM_FACES, math.floor(rand(1, #RANSOM_FACES + 1)))],
                     math.floor(size * RANSOM_SCALES[math.min(3, math.floor(rand(1, 4)))])),
-                fgcolor = C8(inv and WHITE or BLACK),
+                fgcolor = bbColor(inv and theme.paper or (on_accent and theme.on_accent or theme.ink)),
             }
             local sz = tw:getSize()
             local pad = math.floor(size * 0.1)
             local rim = (inv and opts.outline ~= false) and math.max(2, math.floor(size * 0.04)) or 0
             local w, h = sz.w + 2 * (pad + rim), sz.h + 2 * rim
-            local tile = newBB(w, h, WHITE)
-            if inv then tile:paintRect(rim, rim, w - 2 * rim, h - 2 * rim, C8(BLACK)) end
+            local tile = newBB(w, h, on_accent and theme.accent or theme.paper)
+            if inv then paintRect(tile, rim, rim, w - 2 * rim, h - 2 * rim, theme.ink) end
             tw:paintTo(tile, rim + pad, rim)
             tw:free()
             local deg = rand(-14, 14)
             local cx = x + w / 2
             local cy = y + h / 2 + rand(-0.1, 0.1) * size + (cx - start_x) * (opts.slope or 0)
             rotBlit(dst, tile, nil, cx, cy, deg)
-            if mask then rotBlit(mask, tile, nil, cx, cy, deg, WHITE) end
+            if mask then rotBlit(mask, tile, nil, cx, cy, deg, MASK_ON) end
             tile:free()
             x = x + w * 0.92 - 4
         end
@@ -290,15 +391,15 @@ local function getBookData(ui, state)
     }
 end
 
--- the cover as an 8-bit buffer we own, or nil
-local function getCover8(ui)
+-- the cover as a buffer we own (8-bit or colour, per rgb_mode), or nil
+local function getCover(ui)
     if not (ui.bookinfo and ui.document) then return end
     local ok, bb = pcall(ui.bookinfo.getCoverImage, ui.bookinfo, ui.document)
     if not ok or not bb then return end
-    local c8 = newBB(bb:getWidth(), bb:getHeight())
-    c8:blitFrom(bb, 0, 0, 0, 0, bb:getWidth(), bb:getHeight())
+    local owned = newBB(bb:getWidth(), bb:getHeight())
+    owned:blitFrom(bb, 0, 0, 0, 0, bb:getWidth(), bb:getHeight())
     bb:free()
-    return c8
+    return owned
 end
 
 -- splits the title into up to 3 lines of similar length
@@ -323,7 +424,9 @@ end
 -- The screen
 --------------------------------------------------------------------------------
 
-local function drawPhantom(canvas, book, cover)
+local function drawPhantom(canvas, book, cover, theme)
+    theme = theme or THEMES.classic
+    rgb_mode = canvas:getType() == Blitbuffer.TYPE_BBRGB32
     local W, H = canvas:getWidth(), canvas:getHeight()
     local kx, ky = W / 1236, H / 1648
     local k = math.min(kx, ky)
@@ -331,14 +434,14 @@ local function drawPhantom(canvas, book, cover)
     local function Y(v) return v * ky end
     local rand = newRandom(stringSeed(book.title))
 
-    canvas:fill(C8(BLACK))
+    paintRect(canvas, 0, 0, W, H, theme.ink)
 
     -- speed rays
     local ox, oy = X(820), Y(640)
     for deg = 0, 354, 6 do
         local a0, a1 = math.rad(deg), math.rad(deg + 2.2)
         local R = 3000 * k
-        fillPoly(canvas, { ox, oy, ox + R * math.cos(a0), oy + R * math.sin(a0), ox + R * math.cos(a1), oy + R * math.sin(a1) }, RAY)
+        fillPoly(canvas, { ox, oy, ox + R * math.cos(a0), oy + R * math.sin(a0), ox + R * math.cos(a1), oy + R * math.sin(a1) }, theme.ray)
     end
 
     -- splash: white rim, black rim, then the art texture split by a diagonal
@@ -351,8 +454,8 @@ local function drawPhantom(canvas, book, cover)
         splash[#splash + 1] = scx + r * k * math.cos(a)
         splash[#splash + 1] = scy + r * k * math.sin(a)
     end
-    fillPoly(canvas, grow(splash, scx, scy, 10 * k), WHITE)
-    fillPoly(canvas, grow(splash, scx, scy, 4 * k), BLACK)
+    fillPoly(canvas, grow(splash, scx, scy, 10 * k), theme.paper)
+    fillPoly(canvas, grow(splash, scx, scy, 4 * k), theme.ink)
 
     local split_y0, split_y1 = Y(1250), Y(380) -- the slash, from the left edge to the right edge
     if cover then
@@ -373,22 +476,24 @@ local function drawPhantom(canvas, book, cover)
                 local fx = math.min(cw - 1.001, math.max(0, off_x + x / f - 0.5))
                 local sx = math.floor(fx)
                 local tx = fx - sx
-                local top = r0[sx].a + (r0[sx + 1].a - r0[sx].a) * tx
-                local bottom = r1[sx].a + (r1[sx + 1].a - r1[sx].a) * tx
+                local l00, l01 = lumaOf(r0[sx]), lumaOf(r0[sx + 1])
+                local l10, l11 = lumaOf(r1[sx]), lumaOf(r1[sx + 1])
+                local top = l00 + (l01 - l00) * tx
+                local bottom = l10 + (l11 - l10) * tx
                 local v = top + (bottom - top) * ty
                 local line_y = split_y0 + (split_y1 - split_y0) * x / W
                 if y > line_y then -- negative below the slash
-                    row[x].a = v > 92 and TEX_DARK or TEX_LIGHT
+                    putPixel(row[x], v > 92 and theme.tex_dark or theme.tex_light)
                 else
-                    row[x].a = v > 150 and TEX_LIGHT or TEX_DARK
+                    putPixel(row[x], v > 150 and theme.tex_light or theme.tex_dark)
                 end
             end
         end)
     else
-        fillPoly(canvas, splash, TEX_LIGHT)
+        fillPoly(canvas, splash, theme.tex_light)
     end
-    thickLine(canvas, 0, split_y0, W, split_y1, 14 * k, WHITE)
-    thickLine(canvas, 0, split_y0 + 22 * k, W, split_y1 + 22 * k, 10 * k, BLACK)
+    thickLine(canvas, 0, split_y0, W, split_y1, 14 * k, theme.paper)
+    thickLine(canvas, 0, split_y0 + 22 * k, W, split_y1 + 22 * k, 10 * k, theme.ink)
 
     -- the cover, tilted, on a jagged white scrap with a hard black shadow
     if cover then
@@ -405,23 +510,23 @@ local function drawPhantom(canvas, book, cover)
         for i = 0, 11 do edge(card_w - card_w * i / 12, card_h - cut()) end
         for i = 0, 11 do edge(cut(), card_h - card_h * i / 12) end
 
-        local card = newBB(card_w, card_h, WHITE)
+        local card = newBB(card_w, card_h, theme.paper)
         card:blitFrom(scaled, pad, pad, 0, 0, cw, ch)
         scaled:free()
-        local card_mask = newBB(card_w, card_h, BLACK)
-        fillPoly(card_mask, jag, WHITE)
-        card_mask:paintRect(pad, pad, cw, ch, C8(WHITE))
+        local card_mask = newBB(card_w, card_h, MASK_OFF)
+        fillPoly(card_mask, jag, MASK_ON)
+        paintRect(card_mask, pad, pad, cw, ch, MASK_ON)
 
         local rim_d = math.floor(7 * k)
-        local rim = newBB(card_w + 2 * rim_d, card_h + 2 * rim_d, BLACK)
+        local rim = newBB(card_w + 2 * rim_d, card_h + 2 * rim_d, MASK_OFF)
         local jag_rim = {}
         for i = 1, #jag, 2 do jag_rim[i], jag_rim[i + 1] = jag[i] + rim_d, jag[i + 1] + rim_d end
         local jcx, jcy = centroid(jag_rim)
-        fillPoly(rim, grow(jag_rim, jcx, jcy, rim_d), WHITE)
+        fillPoly(rim, grow(jag_rim, jcx, jcy, rim_d), MASK_ON)
 
         local cx, cy, deg = X(820), Y(600), 7
-        rotBlit(canvas, nil, rim, cx + 22 * k, cy + 26 * k, deg, BLACK) -- shadow
-        rotBlit(canvas, nil, rim, cx, cy, deg, BLACK)
+        rotBlit(canvas, nil, rim, cx + 22 * k, cy + 26 * k, deg, theme.ink) -- shadow
+        rotBlit(canvas, nil, rim, cx, cy, deg, theme.ink)
         rotBlit(canvas, card, card_mask, cx, cy, deg)
         card:free()
         card_mask:free()
@@ -432,16 +537,16 @@ local function drawPhantom(canvas, book, cover)
     do
         local s = 0.85 * k
         local lw, lh = 520 * s, 260 * s
-        local layer, mask = newBB(lw, lh, BLACK), newBB(lw, lh, BLACK)
+        local layer, mask = newBB(lw, lh, theme.ink), newBB(lw, lh, MASK_OFF)
         local shape = { 30 * s, 30 * s, 500 * s, 0, 480 * s, 200 * s, 0, 230 * s }
-        fillPoly(layer, shape, WHITE)
-        fillPoly(mask, shape, WHITE)
-        drawText(layer, book.date, FONT.sans_bi, (#book.date <= 4 and 124 or 100) * s, BLACK, 40 * s, 34 * s)
-        fillPoly(layer, { 330 * s, 40 * s, 480 * s, 30 * s, 470 * s, 110 * s, 320 * s, 120 * s }, BLACK)
-        drawText(layer, book.weekday, FONT.sans_bi, 50 * s, WHITE, 400 * s, 75 * s, "m", "m")
+        fillPoly(layer, shape, theme.paper)
+        fillPoly(mask, shape, MASK_ON)
+        drawText(layer, book.date, FONT.sans_bi, (#book.date <= 4 and 124 or 100) * s, theme.ink, 40 * s, 34 * s)
+        fillPoly(layer, { 330 * s, 40 * s, 480 * s, 30 * s, 470 * s, 110 * s, 320 * s, 120 * s }, theme.tag)
+        drawText(layer, book.weekday, FONT.sans_bi, 50 * s, theme.tag_text, 400 * s, 75 * s, "m", "m")
         local words = util.splitToArray(book.time_of_day, " ")
         for i, word in ipairs(words) do
-            drawText(layer, word, FONT.sans_bi, (#word > 6 and 26 or 34) * s, BLACK, 330 * s, (130 + (i - 1) * 35) * s)
+            drawText(layer, word, FONT.sans_bi, (#word > 6 and 26 or 34) * s, theme.ink, 330 * s, (130 + (i - 1) * 35) * s)
         end
         local ex, ey = rotatedExtents(lw, lh, 8)
         rotBlit(canvas, layer, mask, W - X(480) + ex, Y(24) + ey, 8)
@@ -457,7 +562,7 @@ local function drawPhantom(canvas, book, cover)
         for _, line in ipairs(lines) do longest = math.max(longest, #line) end
         size = math.min(size, 760 * k / (longest * 0.78))
         for i, line in ipairs(lines) do
-            ransom(canvas, nil, X(20 + 30 * (i - 1)), Y(40) + (i - 1) * size * 1.52, line, size, rand,
+            ransom(canvas, nil, X(20 + 30 * (i - 1)), Y(40) + (i - 1) * size * 1.52, line, size, rand, theme,
                 { slope = math.tan(math.rad(8)) })
         end
     end
@@ -465,7 +570,7 @@ local function drawPhantom(canvas, book, cover)
     -- menu: a stack of slanted rows, the selected one inverted and blown up
     do
         local lw, lh = 1000 * k, 760 * k
-        local layer, mask = newBB(lw, lh, BLACK), newBB(lw, lh, BLACK)
+        local layer, mask = newBB(lw, lh, theme.ink), newBB(lw, lh, MASK_OFF)
         local last_label, last_value
         if book.series then
             last_label, last_value = "SERIES", book.series_index and ("BOOK " .. book.series_index) or book.series:upper()
@@ -483,19 +588,20 @@ local function drawPhantom(canvas, book, cover)
             local x = (40 + (i - 1) * 44) * k
             if i == 2 then
                 local shape = { x - 30 * k, y + 10 * k, x + 900 * k, y - 20 * k, x + 870 * k, y + 190 * k, x - 10 * k, y + 170 * k }
-                fillPoly(layer, shape, WHITE)
-                fillPoly(mask, shape, WHITE)
-                ransom(layer, mask, x + 10 * k, y + 22 * k, row[1], 70 * k, rand, { inv_ratio = 0.35, outline = false })
-                drawText(layer, row[2], FONT.sans_bi, 110 * k, BLACK, x + 860 * k, y + 90 * k, "r", "m")
+                fillPoly(layer, shape, theme.accent)
+                fillPoly(mask, shape, MASK_ON)
+                ransom(layer, mask, x + 10 * k, y + 22 * k, row[1], 70 * k, rand, theme,
+                    { inv_ratio = 0.35, outline = false, no_accent = true })
+                drawText(layer, row[2], FONT.sans_bi, 110 * k, theme.on_accent, x + 860 * k, y + 90 * k, "r", "m")
                 y = y + 220 * k
             else
                 local shape = { x, y + 6 * k, x + 560 * k, y, x + 545 * k, y + 86 * k, x + 8 * k, y + 92 * k }
                 local scx2, scy2 = centroid(shape)
-                fillPoly(layer, shape, WHITE)
-                fillPoly(mask, shape, WHITE)
-                fillPoly(layer, grow(shape, scx2, scy2, -5 * k), BLACK)
-                drawText(layer, row[1], FONT.sans_bi, 50 * k, WHITE, x + 26 * k, y + 46 * k, "l", "m")
-                drawText(layer, row[2], FONT.sans_bi, 40 * k, DIM_TEXT, x + 530 * k, y + 46 * k, "r", "m")
+                fillPoly(layer, shape, theme.paper)
+                fillPoly(mask, shape, MASK_ON)
+                fillPoly(layer, grow(shape, scx2, scy2, -5 * k), theme.ink)
+                drawText(layer, row[1], FONT.sans_bi, 50 * k, theme.paper, x + 26 * k, y + 46 * k, "l", "m")
+                drawText(layer, row[2], FONT.sans_bi, 40 * k, theme.dim, x + 530 * k, y + 46 * k, "r", "m")
                 y = y + 118 * k
             end
         end
@@ -506,22 +612,22 @@ local function drawPhantom(canvas, book, cover)
     end
 
     -- pointer at the selected row, stars
-    fillPoly(canvas, { X(6), Y(1150), X(140), Y(1110), X(52), Y(1200) }, WHITE)
+    fillPoly(canvas, { X(6), Y(1150), X(140), Y(1110), X(52), Y(1200) }, theme.accent)
     for _, st in ipairs({ { 1130, 360, 40 }, { 110, 900, 30 }, { 1160, 1500, 50 }, { 700, 150, 22 } }) do
-        star(canvas, X(st[1]), Y(st[2]), (st[3] + 10) * k, BLACK)
-        star(canvas, X(st[1]), Y(st[2]), st[3] * k, WHITE)
+        star(canvas, X(st[1]), Y(st[2]), (st[3] + 10) * k, theme.ink)
+        star(canvas, X(st[1]), Y(st[2]), st[3] * k, theme.paper)
     end
 
     -- ticker along the bottom
     local bar_h = math.floor(64 * k)
-    canvas:paintRect(0, H - bar_h, W, bar_h, C8(WHITE))
+    paintRect(canvas, 0, H - bar_h, W, bar_h, theme.accent)
     -- built with inserts: a nil in a table constructor leaves a hole that table.concat rejects
     local parts = {}
     if book.author ~= "" then table.insert(parts, book.author:upper()) end
     if book.series and book.series ~= "" then table.insert(parts, book.series:upper()) end
     table.insert(parts, "KEEP READING")
     local ticker = "•  " .. table.concat(parts, "  •  ") .. "  "
-    drawText(canvas, ticker:rep(3), FONT.sans_bi, 30 * k, BLACK, 24 * k, H - bar_h / 2, "l", "m", W - 24 * k)
+    drawText(canvas, ticker:rep(3), FONT.sans_bi, 30 * k, theme.on_accent, 24 * k, H - bar_h / 2, "l", "m", W - 24 * k)
 end
 
 --------------------------------------------------------------------------------
@@ -533,12 +639,22 @@ local PhantomMenu = Widget:extend {
     state = nil,
 }
 
+-- the theme to draw with; colour themes need a colour screen, so anything else gets the classic look
+local function pickTheme()
+    local colour_screen = Screen.isColorEnabled and Screen:isColorEnabled()
+    local theme = THEMES[G_reader_settings:readSetting(THEME_SETTING) or "classic"] or THEMES.classic
+    if not colour_screen then return THEMES.classic, false end
+    return theme, theme ~= THEMES.classic
+end
+
 function PhantomMenu:init()
     local size = Screen:getSize()
     self.dimen = Geom:new { x = 0, y = 0, w = size.w, h = size.h }
+    local theme, use_colour = pickTheme()
+    rgb_mode = use_colour
     self.canvas = newBB(size.w, size.h)
-    local cover = getCover8(self.ui)
-    local ok, err = pcall(drawPhantom, self.canvas, getBookData(self.ui, self.state), cover)
+    local cover = getCover(self.ui)
+    local ok, err = pcall(drawPhantom, self.canvas, getBookData(self.ui, self.state), cover, theme)
     if cover then cover:free() end
     if not ok then
         logger.warn("Phantom menu: failed to draw", err)
@@ -610,6 +726,19 @@ end
 -- Sleep screen menu entry
 --------------------------------------------------------------------------------
 
+local function themeMenu()
+    local items = {}
+    for __, id in ipairs(THEME_ORDER) do
+        table.insert(items, {
+            text = _(THEMES[id].name),
+            checked_func = function() return (G_reader_settings:readSetting(THEME_SETTING) or "classic") == id end,
+            callback = function() G_reader_settings:saveSetting(THEME_SETTING, id) end,
+            radio = true,
+        })
+    end
+    return items
+end
+
 local orig_dofile = dofile
 
 _G.dofile = function(filepath)
@@ -625,8 +754,13 @@ _G.dofile = function(filepath)
         callback = function() G_reader_settings:saveSetting("screensaver_type", SCREENSAVER_TYPE) end,
         radio = true,
     })
+    table.insert(wallpaper_submenu, math.min(9, #wallpaper_submenu + 1), {
+        text = _("Phantom menu theme"),
+        help_text = _("Colour themes need a colour e-ink screen with colour enabled; other screens always use the classic black and white look."),
+        sub_item_table = themeMenu(),
+    })
     return result
 end
 
 -- exposed for testing outside KOReader
-return { draw = drawPhantom }
+return { draw = drawPhantom, themes = THEMES, theme_order = THEME_ORDER }

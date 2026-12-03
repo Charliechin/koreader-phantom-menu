@@ -29,6 +29,21 @@ The scraps and splash are seeded from the title, so each book always gets the sa
 Tested on KOReader v2026.07.2 on a Kindle Paperwhite (1236 × 1648). The layout is designed at that
 size and scales to other screens.
 
+## Colour themes
+On a colour e-ink screen (Kaleido, Gallery 3, ...) the screen can be drawn in the colours of the
+Persona games. Pick one in **Settings → Screen → Sleep screen → Wallpaper → Phantom menu theme**:
+
+| Theme | Colours |
+| --- | --- |
+| Classic (default) | black and white, as before |
+| Persona 3 | navy and electric blue |
+| Persona 4 | black and yellow |
+| Persona 5 | black, red and white |
+
+The book cover stays in its own colours. Colour themes need a colour screen with colour rendering
+enabled (**Settings → Screen → Colour**); on any other screen the classic look is used whatever theme is picked.
+The palettes are the `THEMES` table at the top of the patch, so adding or tweaking one is a few lines.
+
 ## Behaviour
 
 - **Only inside a book.** The screen needs a book to draw from; when the device sleeps from the file
@@ -42,7 +57,7 @@ size and scales to other screens.
 
 KOReader has no arbitrary-angle rotation or polygon drawing, so the patch carries small helpers for
 both: a scanline polygon filler and a rotated blit with optional masks. The whole screen is drawn into
-an offscreen 8-bit buffer and copied to the screen in one go. Ransom letters use a few fonts bundled
+an offscreen buffer (8-bit greyscale, or 32-bit colour for the colour themes) and copied to the screen in one go. Ransom letters use a few fonts bundled
 with KOReader (Noto Sans, Noto Serif, Droid Sans Mono) at three sizes, which keeps KOReader's font
 cache small.
 
